@@ -1,0 +1,23 @@
+# File biên dịch và cache của Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Môi trường ảo (Virtual environments)
+.venv/
+venv/
+env/
+
+# File tạm của Jupyter Notebook, hệ điều hành và IDE
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Dữ liệu FashionMNIST (PyTorch sẽ tự động tải về khi chạy code)
+data/
+
+# Ghi chú: KHÔNG bỏ qua checkpoints/ và outputs/ để các thành viên trong nhóm
+# có thể chủ động chia sẻ trọng số mô hình (.pth), log kết quả và biểu đồ (.png) qua GitHub.

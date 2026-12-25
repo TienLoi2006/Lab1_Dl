@@ -1,0 +1,395 @@
+"""Quản lý và chạy chuỗi 5 thí nghiệm MLP có kiểm soát trên FashionMNIST."""
+
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+import pandas as pd
+import torch
+import torch.nn as nn
+
+from src.config import (
+    CHECKPOINT_DIR,
+    DATA_DIR,
+    DEFAULT_BATCH_SIZE,
+    DEFAULT_EPOCHS,
+    DEFAULT_NUM_WORKERS,
+    INPUT_DIM,
+    NUM_CLASSES,
+    OUTPUT_DIR,
+    SEED,
+)
+from src.dataset import get_dataloaders
+from src.engine import create_optimizer, fit
+from src.models import FashionMLP
+from src.utils import count_parameters, ensure_dirs, get_device, save_json, set_seed
+
+
+def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]]:
+    """Trả về danh sách 5 cấu hình thí nghiệm MLP chuẩn để so sánh có kiểm soát.
+
+    Tất cả thí nghiệm đều dùng chung số `epochs` để dễ đặt lên cùng trục thời gian
+    khi vẽ biểu đồ so sánh Validation Loss / Accuracy.
+
+    Args:
+        epochs: Số epoch huấn luyện cho mỗi thí nghiệm.
+
+    Returns:
+        Danh sách gồm 5 dictionary cấu hình thí nghiệm.
+    """
+    return [
+        {
+            "name": "exp1_baseline_sgd",
+            "description": "Baseline MLP 2 tầng ẩn với SGD + Momentum",
+            "hidden_dims": [256, 128],
+            "activation": "relu",
+            "dropout": 0.0,
+            "use_batchnorm": False,
+            "optimizer": "sgd",
+            "lr": 0.01,
+            "momentum": 0.9,
+            "weight_decay": 0.0,
+            "scheduler": None,
+            "batch_size": DEFAULT_BATCH_SIZE,
+            "epochs": epochs,
+            "use_augmentation": False,
+        },
+        {
+            "name": "exp2_adam_baseline",
+            "description": "So sánh SGD vs Adam (giữ nguyên kiến trúc MLP 2 tầng ẩn)",
+            "hidden_dims": [256, 128],
+            "activation": "relu",
+            "dropout": 0.0,
+            "use_batchnorm": False,
+            "optimizer": "adam",
+            "lr": 1e-3,
+            "momentum": 0.0,
+            "weight_decay": 0.0,
+            "scheduler": None,
+            "batch_size": DEFAULT_BATCH_SIZE,
+            "epochs": epochs,
+            "use_augmentation": False,
+        },
+        {
+            "name": "exp3_sigmoid_compare",
+            "description": "So sánh hàm kích hoạt ReLU vs Sigmoid trên cùng kiến trúc",
+            "hidden_dims": [256, 128],
+            "activation": "sigmoid",
+            "dropout": 0.0,
+            "use_batchnorm": False,
+            "optimizer": "adam",
+            "lr": 1e-3,
+            "momentum": 0.0,
+            "weight_decay": 0.0,
+            "scheduler": None,
+            "batch_size": DEFAULT_BATCH_SIZE,
+            "epochs": epochs,
+            "use_augmentation": False,
+        },
+        {
+            "name": "exp4_deeper_wider",
+            "description": "Tăng độ sâu & độ rộng (3 tầng ẩn) để quan sát hiện tượng Overfitting",
+            "hidden_dims": [512, 256, 128],
+            "activation": "relu",
+            "dropout": 0.0,
+            "use_batchnorm": False,
+            "optimizer": "adam",
+            "lr": 1e-3,
+            "momentum": 0.0,
+            "weight_decay": 0.0,
+            "scheduler": None,
+            "batch_size": DEFAULT_BATCH_SIZE,
+            "epochs": epochs,
+            "use_augmentation": False,
+        },
+        {
+            "name": "exp5_regularized_mlp",
+            "description": "MLP 3 tầng ẩn kèm BatchNorm1d + Dropout + Weight Decay + ReduceLROnPlateau",
+            "hidden_dims": [512, 256, 128],
+            "activation": "relu",
+            "dropout": 0.3,
+            "use_batchnorm": True,
+            "optimizer": "adam",
+            "lr": 1e-3,
+            "momentum": 0.0,
+            "weight_decay": 1e-4,
+            "scheduler": "plateau",
+            "batch_size": DEFAULT_BATCH_SIZE,
+            "epochs": epochs,
+            "use_augmentation": False,
+        },
+    ]
+
+
+def create_scheduler(
+    optimizer: torch.optim.Optimizer,
+    scheduler_name: Optional[str],
+    epochs: int,
+) -> Optional[Any]:
+    """Khởi tạo bộ điều chỉnh tốc độ học (LR Scheduler) theo tên chuỗi.
+
+    Args:
+        optimizer: Bộ tối ưu hóa đang sử dụng.
+        scheduler_name: `"plateau"`, `"step"`, `"cosine"`, hoặc `None` nếu không dùng.
+        epochs: Tổng số epoch huấn luyện (dùng để cấu hình `StepLR`/`CosineAnnealingLR`).
+
+    Returns:
+        Đối tượng LR Scheduler hoặc `None`.
+
+    Raises:
+        ValueError: Nếu tên scheduler không được hỗ trợ.
+    """
+    if scheduler_name is None or str(scheduler_name).strip() == "":
+        return None
+
+    key = str(scheduler_name).lower().strip()
+    if key == "plateau":
+        return torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=0.5,
+            patience=2,
+        )
+    if key == "step":
+        return torch.optim.lr_scheduler.StepLR(
+            optimizer,
+            step_size=max(1, epochs // 3),
+            gamma=0.5,
+        )
+    if key == "cosine":
+        return torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=max(1, epochs),
+        )
+
+    raise ValueError(
+        f"Scheduler '{scheduler_name}' không được hỗ trợ. "
+        "Vui lòng chọn: plateau, step, cosine hoặc None."
+    )
+
+
+def run_single_experiment(
+    exp_config: Dict[str, Any],
+    device: torch.device,
+    checkpoint_dir: Union[str, Path] = CHECKPOINT_DIR,
+    data_dir: Union[str, Path] = DATA_DIR,
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    seed: int = SEED,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Chạy độc lập một thí nghiệm MLP từ bước nạp dữ liệu đến lưu Best Checkpoint.
+
+    Hàm tự cố định `set_seed(seed)` trước mỗi lần chạy để đảm bảo phép so sánh
+    giữa các thí nghiệm là hoàn toàn công bằng và tái lập được.
+
+    Args:
+        exp_config: Dictionary mô tả cấu hình của thí nghiệm.
+        device: Thiết bị tính toán (`cuda` hoặc `cpu`).
+        checkpoint_dir: Thư mục lưu file `.pth`.
+        data_dir: Thư mục dữ liệu FashionMNIST.
+        num_workers: Số tiến trình CPU nạp dữ liệu song song.
+        seed: Hạt giống ngẫu nhiên.
+        verbose: Nếu True, in tiến trình huấn luyện từng epoch.
+
+    Returns:
+        Dictionary JSON-safe chứa cấu hình, metadata và lịch sử huấn luyện của thí nghiệm.
+    """
+    exp_name = exp_config["name"]
+    description = exp_config.get("description", "")
+
+    set_seed(seed)
+
+    if verbose:
+        print("\n" + "=" * 72)
+        print(f"Bắt đầu thí nghiệm: {exp_name}")
+        if description:
+            print(f"Mô tả: {description}")
+        print("=" * 72)
+
+    data = get_dataloaders(
+        batch_size=exp_config.get("batch_size", DEFAULT_BATCH_SIZE),
+        use_augmentation=exp_config.get("use_augmentation", False),
+        num_workers=num_workers,
+        seed=seed,
+        data_dir=data_dir,
+        verbose=False,
+    )
+
+    model = FashionMLP(
+        input_dim=INPUT_DIM,
+        hidden_dims=exp_config["hidden_dims"],
+        num_classes=NUM_CLASSES,
+        activation=exp_config.get("activation", "relu"),
+        dropout=exp_config.get("dropout", 0.0),
+        use_batchnorm=exp_config.get("use_batchnorm", False),
+    ).to(device)
+
+    num_params = count_parameters(model)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = create_optimizer(
+        model=model,
+        optimizer_name=exp_config.get("optimizer", "adam"),
+        lr=exp_config.get("lr", 1e-3),
+        weight_decay=exp_config.get("weight_decay", 0.0),
+        momentum=exp_config.get("momentum", 0.9),
+    )
+    epochs = int(exp_config.get("epochs", DEFAULT_EPOCHS))
+    scheduler = create_scheduler(
+        optimizer=optimizer,
+        scheduler_name=exp_config.get("scheduler", None),
+        epochs=epochs,
+    )
+
+    if verbose:
+        print(
+            f"Kiến trúc: {exp_config['hidden_dims']} | Activation: {exp_config.get('activation', 'relu')} | "
+            f"BatchNorm: {exp_config.get('use_batchnorm', False)} | Dropout: {exp_config.get('dropout', 0.0)} | "
+            f"Tham số: {num_params:,}"
+        )
+
+    checkpoint_path = Path(checkpoint_dir) / f"{exp_name}.pth"
+    fit_result = fit(
+        model=model,
+        train_loader=data["train_loader"],
+        val_loader=data["val_loader"],
+        criterion=criterion,
+        optimizer=optimizer,
+        device=device,
+        epochs=epochs,
+        scheduler=scheduler,
+        checkpoint_path=checkpoint_path,
+        mean=data["mean"],
+        std=data["std"],
+        extra_info={"exp_name": exp_name, "description": description},
+        restore_best_weights=True,
+        verbose=verbose,
+    )
+
+    return {
+        "name": exp_name,
+        "description": description,
+        "config": dict(exp_config),
+        "num_params": int(num_params),
+        "mean": float(data["mean"]),
+        "std": float(data["std"]),
+        "best_val_acc": float(fit_result["best_val_acc"]),
+        "best_val_loss": float(fit_result["best_val_loss"]),
+        "best_epoch": int(fit_result["best_epoch"]),
+        "total_time_sec": float(fit_result["total_time_sec"]),
+        "checkpoint_path": fit_result["checkpoint_path"],
+        "history": fit_result["history"],
+    }
+
+
+def run_experiment_suite(
+    experiments: Optional[List[Dict[str, Any]]] = None,
+    device: Optional[torch.device] = None,
+    checkpoint_dir: Union[str, Path] = CHECKPOINT_DIR,
+    data_dir: Union[str, Path] = DATA_DIR,
+    save_path: Union[str, Path] = OUTPUT_DIR / "experiment_results.json",
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    seed: int = SEED,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Chạy tuần tự toàn bộ chuỗi thí nghiệm MLP, chọn mô hình tốt nhất theo Validation Accuracy.
+
+    Tập Test tuyệt đối KHÔNG được chạm tới trong hàm này để giữ đánh giá cuối cùng khách quan.
+
+    Args:
+        experiments: Danh sách cấu hình thí nghiệm (mặc định dùng 5 thí nghiệm chuẩn).
+        device: Thiết bị tính toán (nếu None sẽ tự phát hiện GPU/CPU).
+        checkpoint_dir: Thư mục lưu checkpoint `.pth` cho từng thí nghiệm.
+        data_dir: Thư mục dữ liệu FashionMNIST.
+        save_path: Đường dẫn file JSON lưu tổng hợp kết quả.
+        num_workers: Số tiến trình CPU nạp dữ liệu song song.
+        seed: Hạt giống ngẫu nhiên.
+        verbose: Nếu True, in tiến trình chi tiết.
+
+    Returns:
+        Dictionary chứa `best_experiment_name`, `best_checkpoint_path`, `best_val_acc`
+        và danh sách `experiments`.
+    """
+    ensure_dirs()
+    exp_list = experiments if experiments is not None else get_default_experiments()
+    target_device = device if device is not None else get_device(verbose=verbose)
+
+    results_list: List[Dict[str, Any]] = []
+    best_result: Optional[Dict[str, Any]] = None
+
+    for exp_config in exp_list:
+        res = run_single_experiment(
+            exp_config=exp_config,
+            device=target_device,
+            checkpoint_dir=checkpoint_dir,
+            data_dir=data_dir,
+            num_workers=num_workers,
+            seed=seed,
+            verbose=verbose,
+        )
+        results_list.append(res)
+
+        if best_result is None or res["best_val_acc"] > best_result["best_val_acc"]:
+            best_result = res
+
+    suite_results: Dict[str, Any] = {
+        "best_experiment_name": best_result["name"] if best_result else None,
+        "best_checkpoint_path": best_result["checkpoint_path"] if best_result else None,
+        "best_val_acc": best_result["best_val_acc"] if best_result else 0.0,
+        "experiments": results_list,
+    }
+
+    if save_path is not None:
+        json_path = save_json(suite_results, save_path)
+        if verbose:
+            print(f"\nĐã lưu tổng hợp kết quả thí nghiệm tại: {json_path}")
+
+    if verbose and best_result is not None:
+        print(
+            f"Mô hình tốt nhất (dựa trên Validation Accuracy): "
+            f"{best_result['name']} — {best_result['best_val_acc'] * 100:.2f}% "
+            f"(epoch {best_result['best_epoch']})"
+        )
+
+    return suite_results
+
+
+def build_summary_table(suite_results: Dict[str, Any]) -> pd.DataFrame:
+    """Tổng hợp kết quả các thí nghiệm thành bảng `pandas.DataFrame` dễ đọc cho báo cáo.
+
+    Args:
+        suite_results: Dictionary trả về từ `run_experiment_suite(...)` hoặc đọc từ JSON.
+
+    Returns:
+        DataFrame giữ đúng thứ tự tiến triển thí nghiệm 1 → N.
+    """
+    rows: List[Dict[str, Any]] = []
+    for res in suite_results.get("experiments", []):
+        cfg = res["config"]
+        reg_parts: List[str] = []
+        if cfg.get("use_batchnorm", False):
+            reg_parts.append("BatchNorm1d")
+        if cfg.get("dropout", 0.0) > 0:
+            reg_parts.append(f"Dropout({cfg['dropout']})")
+        if cfg.get("weight_decay", 0.0) > 0:
+            reg_parts.append(f"WD({cfg['weight_decay']})")
+        if cfg.get("scheduler"):
+            reg_parts.append(f"Sched({cfg['scheduler']})")
+        if cfg.get("use_augmentation", False):
+            reg_parts.append("Aug")
+
+        rows.append(
+            {
+                "Thí nghiệm": res["name"],
+                "Kiến trúc": "→".join(str(h) for h in cfg["hidden_dims"]),
+                "Activation": cfg.get("activation", "relu"),
+                "Regularization": ", ".join(reg_parts) if reg_parts else "Không",
+                "Optimizer": cfg.get("optimizer", "adam").upper(),
+                "LR": cfg.get("lr", 1e-3),
+                "Tham số": f"{res['num_params']:,}",
+                "Best Epoch": res["best_epoch"],
+                "Best Val Loss": round(res["best_val_loss"], 4),
+                "Best Val Acc (%)": round(res["best_val_acc"] * 100, 2),
+                "Thời gian (s)": round(res["total_time_sec"], 2),
+            }
+        )
+
+    return pd.DataFrame(rows)
