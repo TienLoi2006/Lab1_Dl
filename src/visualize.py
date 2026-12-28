@@ -21,6 +21,18 @@ def _to_numpy_1d(values: Union[torch.Tensor, np.ndarray, Sequence[int]]) -> np.n
     return np.asarray(values).ravel()
 
 
+def _prepare_display_image(
+    img_tensor: torch.Tensor,
+    mean: Union[float, Sequence[float]],
+    std: Union[float, Sequence[float]],
+) -> tuple:
+    """Un-normalize ảnh và trả về `(img_np, cmap)` phù hợp cho cả ảnh xám 1 kênh và RGB 3 kênh."""
+    img = unnormalize_image(img_tensor, mean, std)
+    if img.ndim == 3 and img.shape[0] == 3:
+        return img.permute(1, 2, 0).numpy(), None
+    return img.squeeze(0).numpy(), "gray"
+
+
 def _finalize_figure(
     fig: plt.Figure,
     save_path: Optional[Union[str, Path]],
@@ -357,8 +369,8 @@ def plot_experiment_comparison(
 
 def plot_predicted_vs_actual(
     predictions: Dict[str, torch.Tensor],
-    mean: float,
-    std: float,
+    mean: Union[float, Sequence[float]],
+    std: Union[float, Sequence[float]],
     class_names: Sequence[str] = CLASS_NAMES,
     num_images: int = 16,
     seed: int = 42,
@@ -410,7 +422,7 @@ def plot_predicted_vs_actual(
             continue
 
         sample_idx = int(chosen_indices[ax_idx])
-        img = unnormalize_image(images[sample_idx], mean, std).squeeze(0).numpy()
+        img, cmap = _prepare_display_image(images[sample_idx], mean, std)
         true_cls = int(labels[sample_idx].item())
         pred_cls = int(preds[sample_idx].item())
         conf_pct = float(probs[sample_idx].item()) * 100.0
@@ -418,7 +430,7 @@ def plot_predicted_vs_actual(
         is_correct = true_cls == pred_cls
         title_color = "forestgreen" if is_correct else "crimson"
 
-        ax.imshow(img, cmap="gray")
+        ax.imshow(img, cmap=cmap)
         ax.set_title(
             f"Thật: {class_names[true_cls]}\nDự đoán: {class_names[pred_cls]} ({conf_pct:.1f}%)",
             fontsize=9,
@@ -433,8 +445,8 @@ def plot_predicted_vs_actual(
 
 def plot_misclassified_images(
     predictions: Dict[str, torch.Tensor],
-    mean: float,
-    std: float,
+    mean: Union[float, Sequence[float]],
+    std: Union[float, Sequence[float]],
     class_names: Sequence[str] = CLASS_NAMES,
     num_images: int = 16,
     sort_by_confidence: bool = True,
@@ -510,12 +522,12 @@ def plot_misclassified_images(
             continue
 
         sample_idx = selected_indices[ax_idx]
-        img = unnormalize_image(images[sample_idx], mean, std).squeeze(0).numpy()
+        img, cmap = _prepare_display_image(images[sample_idx], mean, std)
         true_cls = int(labels[sample_idx].item())
         pred_cls = int(preds[sample_idx].item())
         conf_pct = float(probs[sample_idx].item()) * 100.0
 
-        ax.imshow(img, cmap="gray")
+        ax.imshow(img, cmap=cmap)
         ax.set_title(
             f"Thật: {class_names[true_cls]}\nDự đoán: {class_names[pred_cls]} ({conf_pct:.1f}%)",
             fontsize=9,
@@ -652,4 +664,136 @@ def plot_per_class_accuracy(
         )
 
     fig.tight_layout()
+    return _finalize_figure(fig, save_path, show)
+
+
+def plot_mlp_vs_transfer_comparison(
+    comparison_records: Sequence[Dict[str, Any]],
+    mlp_labels: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    mlp_preds: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    transfer_labels: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    transfer_preds: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    mlp_label_name: str = "Best MLP",
+    transfer_label_name: str = "Best ResNet18",
+    class_names: Sequence[str] = CLASS_NAMES,
+    save_path: Optional[Union[str, Path]] = None,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """Vẽ biểu đồ đối đầu trực tiếp giữa MLP tự xây và Transfer Learning (`ResNet18`).
+
+    Gồm 2 subplot cạnh nhau:
+    - Trái: Biểu đồ cột nhóm so sánh `Test Accuracy (%)` và `Macro F1 (%)`.
+    - Phải: Chênh lệch độ chính xác từng lớp (`Best ResNet18 - Best MLP`, đơn vị điểm %).
+
+    Args:
+        comparison_records: Danh sách dict gồm `name`, `test_acc` (0..1 hoặc %), `macro_f1` (0..1 hoặc %).
+        mlp_labels: Nhãn thật tập Test của MLP.
+        mlp_preds: Nhãn dự đoán tập Test của MLP.
+        transfer_labels: Nhãn thật tập Test của mô hình Transfer Learning tốt nhất.
+        transfer_preds: Nhãn dự đoán tập Test của mô hình Transfer Learning tốt nhất.
+        mlp_label_name: Tên hiển thị của mô hình MLP tốt nhất.
+        transfer_label_name: Tên hiển thị của mô hình Transfer Learning tốt nhất.
+        class_names: Danh sách tên 10 lớp.
+        save_path: Đường dẫn lưu ảnh `.png` (tùy chọn).
+        show: Nếu True, hiển thị ngay trên notebook.
+
+    Returns:
+        `None` khi `show=True`, ngược lại trả về đối tượng `Figure`.
+    """
+    fig, (ax_overall, ax_delta) = plt.subplots(1, 2, figsize=(16, 5.8))
+    fig.suptitle(
+        f"Đối chiếu hiệu năng trên tập Test: {mlp_label_name} vs Transfer Learning ({transfer_label_name})",
+        fontsize=14,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Subplot 1: So sánh Test Accuracy (%) và Macro F1 (%)
+    names = [rec["name"] for rec in comparison_records]
+    test_accs = [
+        float(rec["test_acc"]) * 100.0 if float(rec["test_acc"]) <= 1.0 else float(rec["test_acc"])
+        for rec in comparison_records
+    ]
+    macro_f1s = [
+        float(rec["macro_f1"]) * 100.0 if float(rec["macro_f1"]) <= 1.0 else float(rec["macro_f1"])
+        for rec in comparison_records
+    ]
+
+    x = np.arange(len(names))
+    bar_width = 0.35
+    bars_acc = ax_overall.bar(x - bar_width / 2, test_accs, width=bar_width, color="steelblue", label="Test Accuracy (%)")
+    bars_f1 = ax_overall.bar(x + bar_width / 2, macro_f1s, width=bar_width, color="darkorange", label="Macro F1-Score (%)")
+
+    ax_overall.set_xticks(x)
+    ax_overall.set_xticklabels(names, rotation=15, ha="right", fontsize=9.5)
+    ax_overall.set_ylabel("Tỉ lệ (%)")
+    ax_overall.set_title("So sánh chỉ số tổng thể trên tập Test (10,000 ảnh)", fontsize=11, pad=8)
+    all_vals = test_accs + macro_f1s
+    if all_vals:
+        ax_overall.set_ylim(max(0.0, min(all_vals) - 6.0), min(100.0, max(all_vals) + 3.0))
+    ax_overall.grid(True, axis="y", linestyle=":", alpha=0.6)
+    ax_overall.legend(loc="lower right", fontsize=9)
+
+    for bars in (bars_acc, bars_f1):
+        for bar in bars:
+            val = bar.get_height()
+            ax_overall.text(
+                bar.get_x() + bar.get_width() / 2,
+                val + 0.15,
+                f"{val:.2f}%",
+                ha="center",
+                va="bottom",
+                fontsize=8.5,
+                fontweight="bold",
+            )
+
+    # Subplot 2: Chênh lệch độ chính xác từng lớp (Transfer - MLP)
+    y_true_mlp = _to_numpy_1d(mlp_labels)
+    y_pred_mlp = _to_numpy_1d(mlp_preds)
+    y_true_tl = _to_numpy_1d(transfer_labels)
+    y_pred_tl = _to_numpy_1d(transfer_preds)
+
+    deltas: List[float] = []
+    for cls_idx in range(len(class_names)):
+        mask_mlp = y_true_mlp == cls_idx
+        mask_tl = y_true_tl == cls_idx
+        acc_mlp = float((y_pred_mlp[mask_mlp] == cls_idx).mean()) * 100.0 if mask_mlp.sum() > 0 else 0.0
+        acc_tl = float((y_pred_tl[mask_tl] == cls_idx).mean()) * 100.0 if mask_tl.sum() > 0 else 0.0
+        deltas.append(acc_tl - acc_mlp)
+
+    order = np.argsort(deltas)
+    sorted_names = [class_names[i] for i in order]
+    sorted_deltas = [deltas[i] for i in order]
+    colors = ["forestgreen" if d >= 0 else "crimson" for d in sorted_deltas]
+
+    y_pos = np.arange(len(sorted_names))
+    bars_delta = ax_delta.barh(y_pos, sorted_deltas, color=colors, alpha=0.9)
+    ax_delta.axvline(0.0, color="black", linewidth=1.1)
+    ax_delta.set_yticks(y_pos)
+    ax_delta.set_yticklabels(sorted_names, fontsize=9.5)
+    ax_delta.set_xlabel(f"Chênh lệch độ chính xác ({transfer_label_name} − {mlp_label_name}, điểm %)")
+    ax_delta.set_title("Mức cải thiện theo từng lớp trên tập Test", fontsize=11, pad=8)
+    ax_delta.grid(True, axis="x", linestyle=":", alpha=0.6)
+
+    if sorted_deltas:
+        min_d = min(sorted_deltas)
+        max_d = max(sorted_deltas)
+        pad = max(1.5, (max_d - min_d) * 0.22)
+        ax_delta.set_xlim(min(0.0, min_d) - pad, max(0.0, max_d) + pad)
+
+    for bar, d_val in zip(bars_delta, sorted_deltas):
+        offset = 0.2 if d_val >= 0 else -0.2
+        ha = "left" if d_val >= 0 else "right"
+        ax_delta.text(
+            d_val + offset,
+            bar.get_y() + bar.get_height() / 2,
+            f"{d_val:+.2f}%",
+            va="center",
+            ha=ha,
+            fontsize=8.5,
+            fontweight="bold",
+            color="darkgreen" if d_val >= 0 else "darkred",
+        )
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
     return _finalize_figure(fig, save_path, show)

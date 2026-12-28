@@ -15,7 +15,11 @@ from src.config import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_NUM_WORKERS,
     IMAGE_SIZE,
+    IMAGENET_MEAN,
+    IMAGENET_STD,
     SEED,
+    TRANSFER_BATCH_SIZE,
+    TRANSFER_IMAGE_SIZE,
     VAL_SIZE,
 )
 
@@ -266,13 +270,16 @@ def get_dataloaders(
 
 def unnormalize_image(
     img_tensor: torch.Tensor,
-    mean: float,
-    std: float,
+    mean: Union[float, Sequence[float]],
+    std: Union[float, Sequence[float]],
 ) -> torch.Tensor:
     """Đảo ngược phép chuẩn hóa Normalize để hiển thị ảnh đúng sắc độ bằng matplotlib.
 
+    Hỗ trợ cả ảnh xám 1 kênh (`mean`, `std` dạng `float`) và ảnh 3 kênh RGB ImageNet
+    (`mean`, `std` dạng danh sách/tuple 3 phần tử).
+
     Args:
-        img_tensor: Tensor ảnh đã chuẩn hóa (ví dụ shape `(1, 28, 28)` hoặc `(28, 28)`).
+        img_tensor: Tensor ảnh đã chuẩn hóa (ví dụ `(1, 28, 28)` hoặc `(3, 96, 96)`).
         mean: Giá trị trung bình đã dùng khi chuẩn hóa.
         std: Độ lệch chuẩn đã dùng khi chuẩn hóa.
 
@@ -280,8 +287,164 @@ def unnormalize_image(
         Tensor ảnh trên CPU đã khôi phục về thang `[0.0, 1.0]`.
     """
     img = img_tensor.detach().cpu().clone()
-    img = img * std + mean
+    if isinstance(mean, (list, tuple)) or isinstance(std, (list, tuple)):
+        mean_t = torch.tensor(mean, dtype=img.dtype).view(-1, 1, 1)
+        std_t = torch.tensor(std, dtype=img.dtype).view(-1, 1, 1)
+        img = img * std_t + mean_t
+    else:
+        img = img * float(std) + float(mean)
     return torch.clamp(img, 0.0, 1.0)
+
+
+def build_transfer_transforms(
+    image_size: int = TRANSFER_IMAGE_SIZE,
+    use_augmentation: bool = False,
+) -> Tuple[transforms.Compose, transforms.Compose]:
+    """Tạo bộ biến đổi ảnh dành riêng cho nhánh Transfer Learning (`ResNet18` ImageNet).
+
+    Ảnh gốc FashionMNIST có dạng `1 x 28 x 28` (grayscale) nên cần:
+    - `Resize((image_size, image_size))` (mặc định `96 x 96`) để phù hợp các tầng pooling của ResNet18.
+    - `Grayscale(num_output_channels=3)` nhân bản 1 kênh xám thành 3 kênh RGB.
+    - Chuẩn hóa theo thống kê ImageNet (`IMAGENET_MEAN`, `IMAGENET_STD`).
+
+    Args:
+        image_size: Kích thước cạnh ảnh đầu vào (mặc định 96).
+        use_augmentation: Nếu True, bật augmentation nhẹ cho tập Train.
+
+    Returns:
+        Cặp `(train_transform, eval_transform)`.
+    """
+    train_ops: List[Any] = []
+    if use_augmentation:
+        train_ops.append(transforms.RandomHorizontalFlip(p=0.5))
+
+    common_ops: List[Any] = [
+        transforms.Resize((int(image_size), int(image_size))),
+        transforms.Grayscale(num_output_channels=3),
+        transforms.ToTensor(),
+        transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
+    ]
+    train_transform = transforms.Compose(train_ops + common_ops)
+    eval_transform = transforms.Compose(common_ops)
+    return train_transform, eval_transform
+
+
+def get_transfer_dataloaders(
+    batch_size: int = TRANSFER_BATCH_SIZE,
+    image_size: int = TRANSFER_IMAGE_SIZE,
+    use_augmentation: bool = False,
+    val_size: int = VAL_SIZE,
+    num_workers: int = DEFAULT_NUM_WORKERS,
+    seed: int = SEED,
+    data_dir: Union[str, Path] = DATA_DIR,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Tạo DataLoader cho nhánh Transfer Learning, dùng CHUNG đúng chỉ số chia tập với MLP.
+
+    Việc tái sử dụng `get_train_val_indices(..., seed=seed)` đảm bảo cả MLP và ResNet18
+    đều huấn luyện & kiểm thử trên chính xác cùng 50,000 Train / 10,000 Val / 10,000 Test.
+
+    Args:
+        batch_size: Số lượng ảnh trong mỗi mini-batch (mặc định 128).
+        image_size: Kích thước ảnh resize (mặc định 96 -> `3 x 96 x 96`).
+        use_augmentation: Bật/tắt augmentation nhẹ cho tập Train.
+        val_size: Số mẫu tập Validation (mặc định 10,000).
+        num_workers: Số tiến trình CPU nạp dữ liệu song song.
+        seed: Hạt giống ngẫu nhiên (khớp với nhánh MLP).
+        data_dir: Thư mục lưu dữ liệu FashionMNIST.
+        verbose: Nếu True, in tóm tắt thông tin DataLoader.
+
+    Returns:
+        Dictionary chứa `train_loader`, `val_loader`, `test_loader`, `train_dataset`,
+        `val_dataset`, `test_dataset`, `mean`, `std`, `image_size`, `train_size`, `val_size`, `test_size`.
+    """
+    data_path = Path(data_dir)
+    data_path.mkdir(parents=True, exist_ok=True)
+
+    raw_train = datasets.FashionMNIST(root=data_path, train=True, download=True)
+    train_indices, val_indices = get_train_val_indices(
+        raw_train.targets,
+        val_size=val_size,
+        seed=seed,
+    )
+
+    train_transform, eval_transform = build_transfer_transforms(
+        image_size=image_size,
+        use_augmentation=use_augmentation,
+    )
+
+    # Tách 2 object FashionMNIST riêng biệt cho Train và Val để tránh dính transform
+    train_base = datasets.FashionMNIST(
+        root=data_path,
+        train=True,
+        download=False,
+        transform=train_transform,
+    )
+    val_base = datasets.FashionMNIST(
+        root=data_path,
+        train=True,
+        download=False,
+        transform=eval_transform,
+    )
+
+    train_dataset = Subset(train_base, train_indices)
+    val_dataset = Subset(val_base, val_indices)
+    test_dataset = datasets.FashionMNIST(
+        root=data_path,
+        train=False,
+        download=True,
+        transform=eval_transform,
+    )
+
+    pin_memory = torch.cuda.is_available()
+    shuffle_generator = torch.Generator().manual_seed(seed)
+
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        generator=shuffle_generator,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+    )
+
+    if verbose:
+        aug_status = "BẬT (HorizontalFlip)" if use_augmentation else "TẮT"
+        print(
+            f"Đã sẵn sàng dữ liệu Transfer Learning (FashionMNIST -> 3x{image_size}x{image_size}):\n"
+            f"  - Train: {len(train_dataset):,} ảnh | Val: {len(val_dataset):,} ảnh | Test: {len(test_dataset):,} ảnh\n"
+            f"  - Chuẩn hóa ImageNet: mean = {list(IMAGENET_MEAN)}, std = {list(IMAGENET_STD)}\n"
+            f"  - batch_size = {batch_size} | Data Augmentation (Train) = {aug_status}"
+        )
+
+    return {
+        "train_loader": train_loader,
+        "val_loader": val_loader,
+        "test_loader": test_loader,
+        "train_dataset": train_dataset,
+        "val_dataset": val_dataset,
+        "test_dataset": test_dataset,
+        "mean": list(IMAGENET_MEAN),
+        "std": list(IMAGENET_STD),
+        "image_size": int(image_size),
+        "train_size": len(train_dataset),
+        "val_size": len(val_dataset),
+        "test_size": len(test_dataset),
+    }
 
 
 def _extract_raw_data_and_targets(dataset: Any) -> Tuple[torch.Tensor, torch.Tensor]:

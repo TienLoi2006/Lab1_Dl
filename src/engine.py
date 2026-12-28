@@ -13,7 +13,7 @@ from sklearn.metrics import accuracy_score, classification_report
 from torch.utils.data import DataLoader
 
 from src.config import CLASS_NAMES
-from src.models import FashionMLP
+from src.models import FashionMLP, FashionTransferResNet18
 
 
 def create_optimizer(
@@ -39,22 +39,26 @@ def create_optimizer(
         ValueError: Nếu tên optimizer không được hỗ trợ.
     """
     key = optimizer_name.lower().strip()
+    trainable_params = [param for param in model.parameters() if param.requires_grad]
+    if not trainable_params:
+        raise ValueError("Mô hình không có tham số nào có requires_grad=True để huấn luyện.")
+
     if key == "sgd":
         return torch.optim.SGD(
-            model.parameters(),
+            trainable_params,
             lr=lr,
             momentum=momentum,
             weight_decay=weight_decay,
         )
     if key == "adam":
         return torch.optim.Adam(
-            model.parameters(),
+            trainable_params,
             lr=lr,
             weight_decay=weight_decay,
         )
     if key == "adamw":
         return torch.optim.AdamW(
-            model.parameters(),
+            trainable_params,
             lr=lr,
             weight_decay=weight_decay,
         )
@@ -151,29 +155,40 @@ def evaluate(
     return avg_loss, accuracy
 
 
+def _serialize_stats(
+    value: Optional[Union[float, Sequence[float]]],
+) -> Optional[Union[float, List[float]]]:
+    """Chuyển `mean`/`std` về kiểu nguyên thủy (`float` hoặc `list[float]`) cho `weights_only=True`."""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [float(v) for v in value]
+    return float(value)
+
+
 def save_checkpoint(
-    model: FashionMLP,
+    model: nn.Module,
     filepath: Union[str, Path],
     epoch: int,
     val_acc: float,
     val_loss: float,
-    mean: Optional[float] = None,
-    std: Optional[float] = None,
+    mean: Optional[Union[float, Sequence[float]]] = None,
+    std: Optional[Union[float, Sequence[float]]] = None,
     extra_info: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    """Lưu trọng số mô hình (`state_dict`) kèm cấu hình kiến trúc và thống kê chuẩn hóa.
+    """Lưu trọng số mô hình (`state_dict`) kèm `model_type`, cấu hình kiến trúc và thống kê chuẩn hóa.
 
     Toàn bộ metadata chỉ dùng kiểu nguyên thủy Python để luôn tải an toàn với
     `torch.load(..., weights_only=True)` trên PyTorch 2.x.
 
     Args:
-        model: Mô hình `FashionMLP` cần lưu.
+        model: Mô hình `FashionMLP` hoặc `FashionTransferResNet18` cần lưu.
         filepath: Đường dẫn file checkpoint `.pth`.
         epoch: Epoch đạt kết quả tốt nhất.
         val_acc: Validation Accuracy tương ứng.
         val_loss: Validation Loss tương ứng.
-        mean: Giá trị trung bình pixel của tập Train (nếu có).
-        std: Độ lệch chuẩn pixel của tập Train (nếu có).
+        mean: Giá trị trung bình chuẩn hóa (float hoặc list 3 phần tử ImageNet).
+        std: Độ lệch chuẩn chuẩn hóa (float hoặc list 3 phần tử ImageNet).
         extra_info: Thông tin bổ sung dạng dict (tùy chọn).
 
     Returns:
@@ -183,13 +198,14 @@ def save_checkpoint(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     checkpoint: Dict[str, Any] = {
+        "model_type": str(getattr(model, "model_type", "mlp")),
         "model_state_dict": model.state_dict(),
         "model_config": model.config,
         "epoch": int(epoch),
         "val_acc": float(val_acc),
         "val_loss": float(val_loss),
-        "mean": float(mean) if mean is not None else None,
-        "std": float(std) if std is not None else None,
+        "mean": _serialize_stats(mean),
+        "std": _serialize_stats(std),
         "extra_info": extra_info or {},
     }
     torch.save(checkpoint, path)
@@ -199,8 +215,12 @@ def save_checkpoint(
 def load_checkpoint(
     filepath: Union[str, Path],
     device: torch.device,
-) -> Tuple[FashionMLP, Dict[str, Any]]:
-    """Tải checkpoint `.pth`, tự động khởi tạo lại đúng kiến trúc `FashionMLP` và nạp trọng số.
+) -> Tuple[nn.Module, Dict[str, Any]]:
+    """Tải checkpoint `.pth`, tự động khởi tạo đúng kiến trúc và nạp trọng số.
+
+    Hỗ trợ tương thích ngược 100% với các checkpoint MLP cũ (không có khóa `model_type`).
+    Với `resnet18_transfer`, luôn khởi tạo với `pretrained=False` để không phải tải lại
+    weights ImageNet từ mạng khi chỉ cần nạp file `.pth`.
 
     Args:
         filepath: Đường dẫn file checkpoint `.pth`.
@@ -208,18 +228,28 @@ def load_checkpoint(
 
     Returns:
         Cặp `(model, checkpoint)` với `model` đã ở chế độ `eval()`.
+
+    Raises:
+        ValueError: Nếu `model_type` trong checkpoint không được hỗ trợ.
     """
     path = Path(filepath)
     checkpoint = torch.load(path, map_location=device, weights_only=True)
+    model_type = checkpoint.get("model_type", "mlp")
 
-    model = FashionMLP(**checkpoint["model_config"]).to(device)
+    if model_type == "mlp":
+        model: nn.Module = FashionMLP(**checkpoint["model_config"]).to(device)
+    elif model_type == "resnet18_transfer":
+        model = FashionTransferResNet18(**checkpoint["model_config"], pretrained=False).to(device)
+    else:
+        raise ValueError(f"Loại mô hình '{model_type}' trong checkpoint không được hỗ trợ.")
+
     model.load_state_dict(checkpoint["model_state_dict"])
     model.eval()
     return model, checkpoint
 
 
 def fit(
-    model: FashionMLP,
+    model: nn.Module,
     train_loader: DataLoader,
     val_loader: DataLoader,
     criterion: nn.Module,
@@ -229,8 +259,8 @@ def fit(
     eval_criterion: Optional[nn.Module] = None,
     scheduler: Optional[Any] = None,
     checkpoint_path: Optional[Union[str, Path]] = None,
-    mean: Optional[float] = None,
-    std: Optional[float] = None,
+    mean: Optional[Union[float, Sequence[float]]] = None,
+    std: Optional[Union[float, Sequence[float]]] = None,
     extra_info: Optional[Dict[str, Any]] = None,
     restore_best_weights: bool = True,
     verbose: bool = True,

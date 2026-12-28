@@ -42,3 +42,9 @@ DEFAULT_EPOCHS = 15
 DEFAULT_LR = 1e-3
 DEFAULT_HIDDEN_DIMS = [256, 128]
 DEFAULT_NUM_WORKERS = 2
+
+# Cấu hình dành riêng cho nhánh mở rộng Transfer Learning (ResNet18 pretrained trên ImageNet)
+IMAGENET_MEAN = (0.485, 0.456, 0.406)
+IMAGENET_STD = (0.229, 0.224, 0.225)
+TRANSFER_IMAGE_SIZE = 96
+TRANSFER_BATCH_SIZE = 128
