@@ -1,4 +1,4 @@
-"""Quản lý và chạy chuỗi 5 thí nghiệm MLP có kiểm soát trên FashionMNIST."""
+"""Quản lý và chạy chuỗi 6 thí nghiệm MLP (5 thí nghiệm kiểm soát + 1 cấu hình MLP tối ưu) trên FashionMNIST."""
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -24,17 +24,24 @@ from src.models import FashionMLP
 from src.utils import count_parameters, ensure_dirs, get_device, save_json, set_seed
 
 
-def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]]:
-    """Trả về danh sách 5 cấu hình thí nghiệm MLP chuẩn để so sánh có kiểm soát.
+def get_default_experiments(
+    epochs: int = DEFAULT_EPOCHS,
+    optimized_epochs: int = 35,
+) -> List[Dict[str, Any]]:
+    """Trả về danh sách 6 cấu hình thí nghiệm MLP chuẩn để so sánh có kiểm soát.
 
-    Tất cả thí nghiệm đều dùng chung số `epochs` để dễ đặt lên cùng trục thời gian
-    khi vẽ biểu đồ so sánh Validation Loss / Accuracy.
+    - 5 thí nghiệm đầu (`exp1`..`exp5`) dùng chung `epochs` (mặc định 15) để cô lập
+      và phân tích từng yếu tố: Optimizer, Activation, độ sâu/rộng và Regularization.
+    - Thí nghiệm thứ 6 (`exp6_optimized_mlp`) áp dụng đầy đủ 5 đòn bẩy tối ưu thuần MLP
+      (mạng rộng hơn, `LeakyReLU`, `BatchNorm1d`, `Dropout(0.25)`, `AdamW`, `Label Smoothing`,
+      `CosineAnnealingLR`, `RandomHorizontalFlip`, `batch_size=128`) trong `optimized_epochs`.
 
     Args:
-        epochs: Số epoch huấn luyện cho mỗi thí nghiệm.
+        epochs: Số epoch huấn luyện cho 5 thí nghiệm đối chứng (`exp1`..`exp5`).
+        optimized_epochs: Số epoch huấn luyện cho cấu hình tối ưu (`exp6_optimized_mlp`).
 
     Returns:
-        Danh sách gồm 5 dictionary cấu hình thí nghiệm.
+        Danh sách gồm 6 dictionary cấu hình thí nghiệm.
     """
     return [
         {
@@ -48,10 +55,12 @@ def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]
             "lr": 0.01,
             "momentum": 0.9,
             "weight_decay": 0.0,
+            "label_smoothing": 0.0,
             "scheduler": None,
             "batch_size": DEFAULT_BATCH_SIZE,
             "epochs": epochs,
             "use_augmentation": False,
+            "augmentation_mode": "flip_only",
         },
         {
             "name": "exp2_adam_baseline",
@@ -64,10 +73,12 @@ def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]
             "lr": 1e-3,
             "momentum": 0.0,
             "weight_decay": 0.0,
+            "label_smoothing": 0.0,
             "scheduler": None,
             "batch_size": DEFAULT_BATCH_SIZE,
             "epochs": epochs,
             "use_augmentation": False,
+            "augmentation_mode": "flip_only",
         },
         {
             "name": "exp3_sigmoid_compare",
@@ -80,10 +91,12 @@ def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]
             "lr": 1e-3,
             "momentum": 0.0,
             "weight_decay": 0.0,
+            "label_smoothing": 0.0,
             "scheduler": None,
             "batch_size": DEFAULT_BATCH_SIZE,
             "epochs": epochs,
             "use_augmentation": False,
+            "augmentation_mode": "flip_only",
         },
         {
             "name": "exp4_deeper_wider",
@@ -96,10 +109,12 @@ def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]
             "lr": 1e-3,
             "momentum": 0.0,
             "weight_decay": 0.0,
+            "label_smoothing": 0.0,
             "scheduler": None,
             "batch_size": DEFAULT_BATCH_SIZE,
             "epochs": epochs,
             "use_augmentation": False,
+            "augmentation_mode": "flip_only",
         },
         {
             "name": "exp5_regularized_mlp",
@@ -112,10 +127,33 @@ def get_default_experiments(epochs: int = DEFAULT_EPOCHS) -> List[Dict[str, Any]
             "lr": 1e-3,
             "momentum": 0.0,
             "weight_decay": 1e-4,
+            "label_smoothing": 0.0,
             "scheduler": "plateau",
             "batch_size": DEFAULT_BATCH_SIZE,
             "epochs": epochs,
             "use_augmentation": False,
+            "augmentation_mode": "flip_only",
+        },
+        {
+            "name": "exp6_optimized_mlp",
+            "description": (
+                "MLP tối ưu: 3 tầng rộng (768→384→192), LeakyReLU, BN, Dropout(0.25), "
+                "AdamW, CosineLR, Label Smoothing & HorizontalFlip (35 epochs)"
+            ),
+            "hidden_dims": [768, 384, 192],
+            "activation": "leaky_relu",
+            "dropout": 0.25,
+            "use_batchnorm": True,
+            "optimizer": "adamw",
+            "lr": 1e-3,
+            "momentum": 0.0,
+            "weight_decay": 1e-4,
+            "label_smoothing": 0.05,
+            "scheduler": "cosine",
+            "batch_size": 128,
+            "epochs": optimized_epochs,
+            "use_augmentation": True,
+            "augmentation_mode": "flip_only",
         },
     ]
 
@@ -159,6 +197,7 @@ def create_scheduler(
         return torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer,
             T_max=max(1, epochs),
+            eta_min=1e-5,
         )
 
     raise ValueError(
@@ -205,9 +244,15 @@ def run_single_experiment(
             print(f"Mô tả: {description}")
         print("=" * 72)
 
+    aug_enabled = bool(exp_config.get("use_augmentation", False))
+    aug_mode = exp_config.get("augmentation_mode", "flip_only")
+    batch_size = int(exp_config.get("batch_size", DEFAULT_BATCH_SIZE))
+    label_smoothing = float(exp_config.get("label_smoothing", 0.0))
+
     data = get_dataloaders(
-        batch_size=exp_config.get("batch_size", DEFAULT_BATCH_SIZE),
-        use_augmentation=exp_config.get("use_augmentation", False),
+        batch_size=batch_size,
+        use_augmentation=aug_enabled,
+        augmentation_mode=aug_mode,
         num_workers=num_workers,
         seed=seed,
         data_dir=data_dir,
@@ -224,7 +269,10 @@ def run_single_experiment(
     ).to(device)
 
     num_params = count_parameters(model)
-    criterion = nn.CrossEntropyLoss()
+    # Tách riêng loss huấn luyện (có thể bật label_smoothing) và loss đánh giá (chuẩn 0.0)
+    # để Validation Loss của tất cả thí nghiệm so sánh công bằng trên cùng 1 thang đo.
+    train_criterion = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
+    eval_criterion = nn.CrossEntropyLoss()
     optimizer = create_optimizer(
         model=model,
         optimizer_name=exp_config.get("optimizer", "adam"),
@@ -240,10 +288,12 @@ def run_single_experiment(
     )
 
     if verbose:
+        aug_label = f"BẬT ({aug_mode})" if aug_enabled else "TẮT"
         print(
             f"Kiến trúc: {exp_config['hidden_dims']} | Activation: {exp_config.get('activation', 'relu')} | "
             f"BatchNorm: {exp_config.get('use_batchnorm', False)} | Dropout: {exp_config.get('dropout', 0.0)} | "
-            f"Tham số: {num_params:,}"
+            f"Tham số: {num_params:,}\n"
+            f"Batch Size: {batch_size} | Label Smoothing: {label_smoothing} | Augmentation: {aug_label}"
         )
 
     checkpoint_path = Path(checkpoint_dir) / f"{exp_name}.pth"
@@ -251,7 +301,8 @@ def run_single_experiment(
         model=model,
         train_loader=data["train_loader"],
         val_loader=data["val_loader"],
-        criterion=criterion,
+        criterion=train_criterion,
+        eval_criterion=eval_criterion,
         optimizer=optimizer,
         device=device,
         epochs=epochs,
@@ -371,10 +422,13 @@ def build_summary_table(suite_results: Dict[str, Any]) -> pd.DataFrame:
             reg_parts.append(f"Dropout({cfg['dropout']})")
         if cfg.get("weight_decay", 0.0) > 0:
             reg_parts.append(f"WD({cfg['weight_decay']})")
+        if cfg.get("label_smoothing", 0.0) > 0:
+            reg_parts.append(f"LS({cfg['label_smoothing']})")
         if cfg.get("scheduler"):
             reg_parts.append(f"Sched({cfg['scheduler']})")
         if cfg.get("use_augmentation", False):
-            reg_parts.append("Aug")
+            aug_tag = "Flip" if cfg.get("augmentation_mode", "flip_only") == "flip_only" else "Aug"
+            reg_parts.append(aug_tag)
 
         rows.append(
             {
@@ -385,7 +439,7 @@ def build_summary_table(suite_results: Dict[str, Any]) -> pd.DataFrame:
                 "Optimizer": cfg.get("optimizer", "adam").upper(),
                 "LR": cfg.get("lr", 1e-3),
                 "Tham số": f"{res['num_params']:,}",
-                "Best Epoch": res["best_epoch"],
+                "Best Epoch": f"{res['best_epoch']}/{cfg['epochs']}",
                 "Best Val Loss": round(res["best_val_loss"], 4),
                 "Best Val Acc (%)": round(res["best_val_acc"] * 100, 2),
                 "Thời gian (s)": round(res["total_time_sec"], 2),

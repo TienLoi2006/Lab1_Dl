@@ -226,6 +226,7 @@ def fit(
     optimizer: torch.optim.Optimizer,
     device: torch.device,
     epochs: int,
+    eval_criterion: Optional[nn.Module] = None,
     scheduler: Optional[Any] = None,
     checkpoint_path: Optional[Union[str, Path]] = None,
     mean: Optional[float] = None,
@@ -240,10 +241,13 @@ def fit(
         model: Mô hình `FashionMLP` cần huấn luyện.
         train_loader: DataLoader tập Train.
         val_loader: DataLoader tập Validation.
-        criterion: Hàm mất mát.
+        criterion: Hàm mất mát dùng cho huấn luyện (có thể bật `label_smoothing`).
         optimizer: Bộ tối ưu hóa.
         device: Thiết bị tính toán (`cuda` hoặc `cpu`).
         epochs: Tổng số epoch huấn luyện.
+        eval_criterion: Hàm mất mát dùng cho Validation (mặc định bằng `criterion`).
+            Tách riêng giúp mọi thí nghiệm so sánh `Val Loss` công bằng trên thang
+            Cross-Entropy chuẩn (`label_smoothing=0.0`).
         scheduler: Learning rate scheduler (tùy chọn).
         checkpoint_path: Đường dẫn lưu Best Checkpoint `.pth` (tùy chọn).
         mean: Giá trị mean tập Train để lưu kèm checkpoint.
@@ -256,6 +260,7 @@ def fit(
         Dictionary chứa `history`, `best_val_acc`, `best_val_loss`, `best_epoch`,
         `total_time_sec` và `checkpoint_path`.
     """
+    val_criterion = eval_criterion if eval_criterion is not None else criterion
     history: Dict[str, List[float]] = {
         "train_loss": [],
         "train_acc": [],
@@ -286,7 +291,7 @@ def fit(
         val_loss, val_acc = evaluate(
             model=model,
             data_loader=val_loader,
-            criterion=criterion,
+            criterion=val_criterion,
             device=device,
         )
 

@@ -90,27 +90,43 @@ def build_transforms(
     mean: float,
     std: float,
     use_augmentation: bool = False,
+    augmentation_mode: str = "flip_only",
 ) -> Tuple[transforms.Compose, transforms.Compose]:
     """Khởi tạo hai bộ biến đổi ảnh riêng biệt cho tập Train và tập Validation/Test.
 
     Args:
         mean: Giá trị trung bình pixel của tập Train (thang `[0.0, 1.0]`).
         std: Độ lệch chuẩn pixel của tập Train (thang `[0.0, 1.0]`).
-        use_augmentation: Nếu True, bật Data Augmentation nhẹ cho tập Train.
+        use_augmentation: Nếu True, bật Data Augmentation cho tập Train.
+        augmentation_mode: Chế độ augmentation khi bật:
+            - `"flip_only"` (mặc định tối ưu cho MLP): chỉ lật ngang ngẫu nhiên vì MLP
+              không bất biến dịch chuyển như CNN nên xoay/dịch có thể làm lệch vị trí pixel.
+            - `"full"`: lật ngang kết hợp xoay/dịch nhẹ (`RandomAffine`).
 
     Returns:
         Cặp `(train_transform, eval_transform)`.
+
+    Raises:
+        ValueError: Nếu `augmentation_mode` không hợp lệ.
     """
     train_ops: List[Any] = []
     if use_augmentation:
-        # Chỉ áp dụng phép biến đổi hợp lý với ảnh thời trang (lật ngang, xoay/dịch nhẹ).
-        # Không dùng RandomVerticalFlip vì quần áo/giày dép không bị lộn ngược trong thực tế.
-        train_ops.extend(
-            [
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.RandomAffine(degrees=10, translate=(0.05, 0.05)),
-            ]
-        )
+        mode = augmentation_mode.lower().strip()
+        if mode == "flip_only":
+            train_ops.append(transforms.RandomHorizontalFlip(p=0.5))
+        elif mode == "full":
+            # Không dùng RandomVerticalFlip vì quần áo/giày dép không bị lộn ngược trong thực tế.
+            train_ops.extend(
+                [
+                    transforms.RandomHorizontalFlip(p=0.5),
+                    transforms.RandomAffine(degrees=10, translate=(0.05, 0.05)),
+                ]
+            )
+        else:
+            raise ValueError(
+                f"Chế độ augmentation_mode='{augmentation_mode}' không hợp lệ. "
+                "Vui lòng chọn: 'flip_only' hoặc 'full'."
+            )
 
     normalize_ops = [
         transforms.ToTensor(),
@@ -126,6 +142,7 @@ def build_transforms(
 def get_dataloaders(
     batch_size: int = DEFAULT_BATCH_SIZE,
     use_augmentation: bool = False,
+    augmentation_mode: str = "flip_only",
     val_size: int = VAL_SIZE,
     num_workers: int = DEFAULT_NUM_WORKERS,
     seed: int = SEED,
@@ -137,6 +154,7 @@ def get_dataloaders(
     Args:
         batch_size: Số lượng ảnh trong mỗi mini-batch.
         use_augmentation: Bật/tắt Data Augmentation cho tập Train.
+        augmentation_mode: Chế độ augmentation (`"flip_only"` hoặc `"full"`).
         val_size: Số lượng ảnh tách ra làm tập Validation (mặc định 10,000).
         num_workers: Số tiến trình CPU tải dữ liệu song song (trên Colab thường dùng 2).
         seed: Hạt giống ngẫu nhiên cho chia tập và xáo trộn batch.
@@ -168,6 +186,7 @@ def get_dataloaders(
         mean=mean,
         std=std,
         use_augmentation=use_augmentation,
+        augmentation_mode=augmentation_mode,
     )
 
     # Bước 5: Tạo HAI đối tượng FashionMNIST riêng biệt cho Train và Val để tránh bẫy
@@ -222,7 +241,7 @@ def get_dataloaders(
     )
 
     if verbose:
-        aug_status = "BẬT" if use_augmentation else "TẮT"
+        aug_status = f"BẬT ({augmentation_mode})" if use_augmentation else "TẮT"
         print(
             f"Đã sẵn sàng dữ liệu FashionMNIST:\n"
             f"  - Train: {len(train_dataset):,} ảnh | Val: {len(val_dataset):,} ảnh | Test: {len(test_dataset):,} ảnh\n"
