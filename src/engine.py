@@ -3,12 +3,16 @@
 import copy
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
+from sklearn.metrics import accuracy_score, classification_report
 from torch.utils.data import DataLoader
 
+from src.config import CLASS_NAMES
 from src.models import FashionMLP
 
 
@@ -402,4 +406,95 @@ def predict_all(
         "preds": torch.cat(all_preds, dim=0),
         "probs": torch.cat(all_max_probs, dim=0),
         "all_probs": torch.cat(all_probs_list, dim=0),
+    }
+
+
+def compute_classification_metrics(
+    labels: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    preds: Union[torch.Tensor, np.ndarray, Sequence[int]],
+    class_names: Sequence[str] = CLASS_NAMES,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Tính toán Accuracy, Precision, Recall và F1-Score chi tiết cho từng lớp và trung bình.
+
+    Args:
+        labels: Nhãn thật (tensor, mảng NumPy hoặc sequence).
+        preds: Nhãn dự đoán tương ứng.
+        class_names: Danh sách tên 10 lớp trang phục.
+        verbose: Nếu True, in tóm tắt các chỉ số tổng thể.
+
+    Returns:
+        Dictionary chứa `accuracy`, `macro_precision`, `macro_recall`, `macro_f1`,
+        `weighted_precision`, `weighted_recall`, `weighted_f1`, `report_dict` và `summary_df`.
+    """
+    y_true = labels.detach().cpu().numpy().ravel() if isinstance(labels, torch.Tensor) else np.asarray(labels).ravel()
+    y_pred = preds.detach().cpu().numpy().ravel() if isinstance(preds, torch.Tensor) else np.asarray(preds).ravel()
+
+    accuracy = float(accuracy_score(y_true, y_pred))
+    report_dict = classification_report(
+        y_true,
+        y_pred,
+        labels=list(range(len(class_names))),
+        target_names=list(class_names),
+        output_dict=True,
+        zero_division=0,
+    )
+
+    rows: List[Dict[str, Any]] = []
+    for cls_name in class_names:
+        cls_stats = report_dict[cls_name]
+        rows.append(
+            {
+                "Lớp": cls_name,
+                "Precision (%)": round(float(cls_stats["precision"]) * 100.0, 2),
+                "Recall (%)": round(float(cls_stats["recall"]) * 100.0, 2),
+                "F1-Score (%)": round(float(cls_stats["f1-score"]) * 100.0, 2),
+                "Số mẫu": int(cls_stats["support"]),
+            }
+        )
+
+    macro_stats = report_dict["macro avg"]
+    weighted_stats = report_dict["weighted avg"]
+    total_support = int(macro_stats["support"])
+
+    rows.append(
+        {
+            "Lớp": "Macro Avg",
+            "Precision (%)": round(float(macro_stats["precision"]) * 100.0, 2),
+            "Recall (%)": round(float(macro_stats["recall"]) * 100.0, 2),
+            "F1-Score (%)": round(float(macro_stats["f1-score"]) * 100.0, 2),
+            "Số mẫu": total_support,
+        }
+    )
+    rows.append(
+        {
+            "Lớp": "Weighted Avg",
+            "Precision (%)": round(float(weighted_stats["precision"]) * 100.0, 2),
+            "Recall (%)": round(float(weighted_stats["recall"]) * 100.0, 2),
+            "F1-Score (%)": round(float(weighted_stats["f1-score"]) * 100.0, 2),
+            "Số mẫu": total_support,
+        }
+    )
+
+    summary_df = pd.DataFrame(rows)
+
+    if verbose:
+        print(
+            f"Tổng hợp chỉ số phân loại trên tập đánh giá ({total_support:,} mẫu):\n"
+            f"  - Overall Accuracy : {accuracy * 100:.2f}%\n"
+            f"  - Macro Precision  : {float(macro_stats['precision']) * 100:.2f}%\n"
+            f"  - Macro Recall     : {float(macro_stats['recall']) * 100:.2f}%\n"
+            f"  - Macro F1-Score   : {float(macro_stats['f1-score']) * 100:.2f}%"
+        )
+
+    return {
+        "accuracy": accuracy,
+        "macro_precision": float(macro_stats["precision"]),
+        "macro_recall": float(macro_stats["recall"]),
+        "macro_f1": float(macro_stats["f1-score"]),
+        "weighted_precision": float(weighted_stats["precision"]),
+        "weighted_recall": float(weighted_stats["recall"]),
+        "weighted_f1": float(weighted_stats["f1-score"]),
+        "report_dict": report_dict,
+        "summary_df": summary_df,
     }

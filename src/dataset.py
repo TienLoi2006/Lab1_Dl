@@ -10,9 +10,11 @@ from torch.utils.data import DataLoader, Subset
 from torchvision import datasets, transforms
 
 from src.config import (
+    CLASS_NAMES,
     DATA_DIR,
     DEFAULT_BATCH_SIZE,
     DEFAULT_NUM_WORKERS,
+    IMAGE_SIZE,
     SEED,
     VAL_SIZE,
 )
@@ -261,3 +263,159 @@ def unnormalize_image(
     img = img_tensor.detach().cpu().clone()
     img = img * std + mean
     return torch.clamp(img, 0.0, 1.0)
+
+
+def _extract_raw_data_and_targets(dataset: Any) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Trích xuất tensor ảnh gốc `(N, H, W)` và nhãn `(N,)` từ `Subset` hoặc `FashionMNIST`."""
+    if isinstance(dataset, Subset):
+        indices = list(dataset.indices)
+        raw_images = dataset.dataset.data[indices]
+        raw_targets = dataset.dataset.targets[indices]
+    else:
+        raw_images = dataset.data
+        raw_targets = dataset.targets
+
+    if not isinstance(raw_images, torch.Tensor):
+        raw_images = torch.as_tensor(raw_images)
+    if not isinstance(raw_targets, torch.Tensor):
+        raw_targets = torch.as_tensor(raw_targets)
+
+    return raw_images.detach().cpu(), raw_targets.detach().cpu()
+
+
+def audit_dataset_integrity(
+    data_bundle: Dict[str, Any],
+    class_names: Sequence[str] = CLASS_NAMES,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Kiểm định tính toàn vẹn dữ liệu ảnh và phân bố lớp trên cả 3 tập Train/Val/Test.
+
+    Các tiêu chí kiểm tra gồm: khớp số lượng ảnh-nhãn, đồng nhất kích thước `(28, 28)`,
+    giá trị `NaN`/`Inf` (missing/corrupted), ảnh đen hoàn toàn hoặc không có phương sai,
+    dải giá trị pixel gốc `[0, 255]`, đầy đủ nhãn lớp `0..9` và độ cân bằng giữa các lớp.
+
+    Args:
+        data_bundle: Dictionary trả về từ `get_dataloaders(...)`.
+        class_names: Danh sách tên 10 lớp trang phục.
+        verbose: Nếu True, in báo cáo kiểm định chi tiết bằng Tiếng Việt.
+
+    Returns:
+        Dictionary chứa kết quả kiểm định từng tập (`train`, `val`, `test`),
+        `class_names`, cờ tổng quát `is_clean` và `is_balanced`.
+    """
+    num_classes = len(class_names)
+    expected_labels = list(range(num_classes))
+    split_map = (
+        ("train", data_bundle["train_dataset"]),
+        ("val", data_bundle["val_dataset"]),
+        ("test", data_bundle["test_dataset"]),
+    )
+
+    report: Dict[str, Any] = {
+        "class_names": list(class_names),
+    }
+    all_clean = True
+    all_balanced = True
+
+    for split_name, ds in split_map:
+        raw_images, raw_targets = _extract_raw_data_and_targets(ds)
+        num_images = int(raw_images.shape[0])
+        num_labels = int(raw_targets.shape[0])
+        image_label_match = num_images == num_labels
+
+        shape_consistent = (
+            raw_images.ndim == 3
+            and int(raw_images.shape[1]) == IMAGE_SIZE
+            and int(raw_images.shape[2]) == IMAGE_SIZE
+        )
+
+        images_float = raw_images.to(torch.float32)
+        targets_float = raw_targets.to(torch.float32)
+
+        nan_pixels = int(torch.isnan(images_float).sum().item())
+        inf_pixels = int(torch.isinf(images_float).sum().item())
+        nan_labels = int((torch.isnan(targets_float) | torch.isinf(targets_float)).sum().item())
+
+        flat_images = images_float.view(num_images, -1)
+        blank_images = int((flat_images.sum(dim=1) == 0).sum().item())
+        zero_var_images = int((flat_images.std(dim=1, unbiased=False) == 0).sum().item())
+
+        pixel_min = float(images_float.min().item()) if num_images > 0 else float("nan")
+        pixel_max = float(images_float.max().item()) if num_images > 0 else float("nan")
+
+        targets_long = raw_targets.to(torch.int64)
+        unique_labels = sorted(int(v) for v in torch.unique(targets_long).tolist())
+        class_counts = [
+            int((targets_long == cls_idx).sum().item()) for cls_idx in range(num_classes)
+        ]
+
+        min_count = min(class_counts) if class_counts else 0
+        max_count = max(class_counts) if class_counts else 0
+        imbalance_ratio = float(max_count / min_count) if min_count > 0 else float("inf")
+
+        split_clean = (
+            image_label_match
+            and shape_consistent
+            and nan_pixels == 0
+            and inf_pixels == 0
+            and nan_labels == 0
+            and blank_images == 0
+            and zero_var_images == 0
+            and pixel_min >= 0.0
+            and pixel_max <= 255.0
+            and unique_labels == expected_labels
+        )
+        split_balanced = imbalance_ratio == 1.0
+
+        all_clean = all_clean and split_clean
+        all_balanced = all_balanced and split_balanced
+
+        report[split_name] = {
+            "num_images": num_images,
+            "num_labels": num_labels,
+            "image_label_match": image_label_match,
+            "shape_consistent": shape_consistent,
+            "nan_pixels": nan_pixels,
+            "inf_pixels": inf_pixels,
+            "nan_labels": nan_labels,
+            "blank_images": blank_images,
+            "zero_var_images": zero_var_images,
+            "pixel_min": pixel_min,
+            "pixel_max": pixel_max,
+            "unique_labels": unique_labels,
+            "class_counts": class_counts,
+            "imbalance_ratio": imbalance_ratio,
+        }
+
+    report["is_clean"] = all_clean
+    report["is_balanced"] = all_balanced
+
+    if verbose:
+        print("=" * 72)
+        print("BÁO CÁO KIỂM ĐỊNH TÍNH TOÀN VẸN & PHÂN BỐ LỚP (EDA AUDIT)")
+        print("=" * 72)
+        for split_name in ("train", "val", "test"):
+            info = report[split_name]
+            ratio_str = (
+                f"{info['imbalance_ratio']:.2f}"
+                if np.isfinite(info["imbalance_ratio"])
+                else "inf"
+            )
+            print(
+                f"[{split_name.upper():5s}] Số ảnh: {info['num_images']:,} | "
+                f"Khớp nhãn: {info['image_label_match']} | "
+                f"Đúng shape {IMAGE_SIZE}x{IMAGE_SIZE}: {info['shape_consistent']}\n"
+                f"        NaN pixel: {info['nan_pixels']} | Inf pixel: {info['inf_pixels']} | "
+                f"NaN/Inf nhãn: {info['nan_labels']} | Ảnh trống: {info['blank_images']} | "
+                f"Ảnh phương sai=0: {info['zero_var_images']}\n"
+                f"        Dải pixel gốc: [{info['pixel_min']:.0f}, {info['pixel_max']:.0f}] | "
+                f"Nhãn: {info['unique_labels']} | Tỉ lệ lệch lớp (max/min): {ratio_str}"
+            )
+        clean_msg = "ĐẠT (0 giá trị thiếu/lỗi, không có ảnh trống)" if all_clean else "CẢNH BÁO (phát hiện dữ liệu bất thường)"
+        balance_msg = "CÂN BẰNG TUYỆT ĐỐI (tỉ lệ 1.00 ở cả 3 tập)" if all_balanced else "CÓ LỆCH LỚP"
+        print("-" * 72)
+        print(f"Kết luận toàn vẹn: {clean_msg}")
+        print(f"Kết luận phân bố lớp: {balance_msg}")
+        print("=" * 72)
+
+    return report

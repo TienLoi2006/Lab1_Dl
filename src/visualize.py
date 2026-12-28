@@ -8,6 +8,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from sklearn.metrics import confusion_matrix
+from torch.utils.data import Subset
 
 from src.config import CLASS_NAMES
 from src.dataset import unnormalize_image
@@ -24,8 +25,12 @@ def _finalize_figure(
     fig: plt.Figure,
     save_path: Optional[Union[str, Path]],
     show: bool,
-) -> plt.Figure:
-    """Lưu file ảnh (nếu có đường dẫn) và quyết định hiển thị hay đóng figure."""
+) -> Optional[plt.Figure]:
+    """Lưu file ảnh (nếu có đường dẫn) và quyết định hiển thị hay đóng figure.
+
+    Khi `show=True`, đóng figure sau `plt.show()` và trả về `None` để tránh
+    Jupyter Notebook tự động vẽ lặp lại ảnh lần thứ hai ở cuối cell.
+    """
     if save_path is not None:
         path = Path(save_path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -33,10 +38,117 @@ def _finalize_figure(
 
     if show:
         plt.show()
-    else:
         plt.close(fig)
+        return None
 
+    plt.close(fig)
     return fig
+
+
+def plot_eda_distributions(
+    data_bundle: Dict[str, Any],
+    audit_report: Dict[str, Any],
+    class_names: Sequence[str] = CLASS_NAMES,
+    sample_size: int = 5000,
+    seed: int = 42,
+    save_path: Optional[Union[str, Path]] = None,
+    show: bool = True,
+) -> Optional[plt.Figure]:
+    """Vẽ 2 biểu đồ EDA cạnh nhau: phân bố lớp (Train/Val/Test) và phân bố cường độ pixel.
+
+    Args:
+        data_bundle: Dictionary trả về từ `get_dataloaders(...)`.
+        audit_report: Dictionary trả về từ `audit_dataset_integrity(...)`.
+        class_names: Danh sách tên 10 lớp trang phục.
+        sample_size: Số lượng ảnh Train lấy mẫu để vẽ histogram pixel nhanh và mượt.
+        seed: Hạt giống ngẫu nhiên khi lấy mẫu ảnh Train.
+        save_path: Đường dẫn lưu ảnh `.png` (tùy chọn).
+        show: Nếu True, hiển thị ngay trên notebook.
+
+    Returns:
+        `None` khi `show=True`, ngược lại trả về đối tượng `Figure`.
+    """
+    fig, (ax_cls, ax_pix) = plt.subplots(1, 2, figsize=(16, 5.4))
+    fig.suptitle(
+        "Phân tích khám phá dữ liệu (EDA) — Phân bố lớp và chuẩn hóa Pixel",
+        fontsize=14,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    # Subplot 1: Phân bố số lượng ảnh theo lớp trên cả 3 tập Train / Validation / Test
+    x = np.arange(len(class_names))
+    bar_width = 0.26
+    train_counts = audit_report["train"]["class_counts"]
+    val_counts = audit_report["val"]["class_counts"]
+    test_counts = audit_report["test"]["class_counts"]
+
+    ax_cls.bar(x - bar_width, train_counts, width=bar_width, color="steelblue", label=f"Train ({sum(train_counts):,})")
+    ax_cls.bar(x, val_counts, width=bar_width, color="darkorange", label=f"Validation ({sum(val_counts):,})")
+    ax_cls.bar(x + bar_width, test_counts, width=bar_width, color="forestgreen", label=f"Test ({sum(test_counts):,})")
+
+    ax_cls.set_xticks(x)
+    ax_cls.set_xticklabels(class_names, rotation=32, ha="right", fontsize=9)
+    ax_cls.set_ylabel("Số lượng ảnh")
+    ax_cls.set_title("Phân bố số lượng ảnh theo lớp (Train / Val / Test)", fontsize=11, pad=8)
+    ax_cls.grid(True, axis="y", linestyle=":", alpha=0.6)
+    ax_cls.legend(loc="upper right", fontsize=9)
+
+    if train_counts and val_counts and test_counts:
+        if len(set(train_counts)) == 1 and len(set(val_counts)) == 1 and len(set(test_counts)) == 1:
+            ax_cls.text(
+                0.5,
+                0.93,
+                f"Cân bằng tuyệt đối: {train_counts[0]:,} Train | {val_counts[0]:,} Val | {test_counts[0]:,} Test / lớp",
+                transform=ax_cls.transAxes,
+                ha="center",
+                va="top",
+                fontsize=8.5,
+                bbox={"boxstyle": "round,pad=0.3", "facecolor": "#eef6ee", "edgecolor": "forestgreen"},
+            )
+            ax_cls.set_ylim(0, max(train_counts) * 1.2)
+
+    # Subplot 2: Phân bố cường độ Pixel trước và sau Normalize
+    train_ds = data_bundle["train_dataset"]
+    if isinstance(train_ds, Subset):
+        raw_train_pixels = train_ds.dataset.data[list(train_ds.indices)]
+    else:
+        raw_train_pixels = train_ds.data
+
+    total_train = int(raw_train_pixels.shape[0])
+    chosen_size = min(sample_size, total_train)
+    rng = np.random.default_rng(seed)
+    chosen_idx = rng.choice(total_train, size=chosen_size, replace=False)
+
+    pixels_raw = (raw_train_pixels[chosen_idx].to(torch.float32) / 255.0).numpy().ravel()
+    mean = float(data_bundle["mean"])
+    std = float(data_bundle["std"])
+    pixels_norm = (pixels_raw - mean) / std
+
+    ax_pix.hist(
+        pixels_raw,
+        bins=50,
+        density=True,
+        alpha=0.55,
+        color="steelblue",
+        label=f"Trước Normalize [0, 1] (mean={pixels_raw.mean():.3f}, std={pixels_raw.std():.3f})",
+    )
+    ax_pix.hist(
+        pixels_norm,
+        bins=50,
+        density=True,
+        alpha=0.55,
+        color="crimson",
+        label=f"Sau Normalize (mean={pixels_norm.mean():.3f}, std={pixels_norm.std():.3f})",
+    )
+    ax_pix.set_title(f"Phân bố cường độ Pixel (mẫu {chosen_size:,} ảnh Train)", fontsize=11, pad=8)
+    ax_pix.set_xlabel("Giá trị pixel")
+    ax_pix.set_ylabel("Mật độ (Density)")
+    ax_pix.grid(True, linestyle=":", alpha=0.6)
+    ax_pix.legend(fontsize=8.5, loc="upper right")
+
+    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    return _finalize_figure(fig, save_path, show)
 
 
 def plot_sample_images(
@@ -46,7 +158,7 @@ def plot_sample_images(
     class_names: Sequence[str] = CLASS_NAMES,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Hiển thị lưới 2x5 gồm một ảnh mẫu đại diện cho mỗi lớp trong FashionMNIST.
 
     Args:
@@ -58,7 +170,7 @@ def plot_sample_images(
         show: Nếu True, hiển thị ngay trên notebook.
 
     Returns:
-        Đối tượng `matplotlib.figure.Figure`.
+        `None` khi `show=True`, ngược lại trả về đối tượng `Figure`.
     """
     num_classes = len(class_names)
     samples: Dict[int, torch.Tensor] = {}
@@ -71,22 +183,22 @@ def plot_sample_images(
         if len(samples) == num_classes:
             break
 
-    fig, axes = plt.subplots(2, 5, figsize=(12, 5.2))
+    fig, axes = plt.subplots(2, 5, figsize=(12, 5.8))
     fig.suptitle(
         "Ảnh mẫu đại diện cho 10 lớp trong bộ dữ liệu FashionMNIST",
         fontsize=14,
         fontweight="bold",
-        y=1.02,
+        y=0.98,
     )
 
     for cls_idx, ax in enumerate(axes.flat):
         if cls_idx in samples:
             img = unnormalize_image(samples[cls_idx], mean, std).squeeze(0).numpy()
             ax.imshow(img, cmap="gray")
-            ax.set_title(f"{cls_idx}: {class_names[cls_idx]}", fontsize=10)
+            ax.set_title(f"{cls_idx}: {class_names[cls_idx]}", fontsize=10, pad=6)
         ax.axis("off")
 
-    fig.tight_layout()
+    fig.tight_layout(h_pad=1.8, rect=(0.0, 0.0, 1.0, 0.93))
     return _finalize_figure(fig, save_path, show)
 
 
@@ -96,7 +208,7 @@ def plot_training_curves(
     best_epoch: Optional[int] = None,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Vẽ 2 đồ thị cạnh nhau: Train vs Val Loss và Train vs Val Accuracy (%).
 
     Args:
@@ -158,7 +270,7 @@ def plot_experiment_comparison(
     suite_results: Dict[str, Any],
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """So sánh kết quả các thí nghiệm trên 3 biểu đồ: Val Loss, Val Acc và xếp hạng Best Val Acc.
 
     Args:
@@ -252,7 +364,7 @@ def plot_predicted_vs_actual(
     seed: int = 42,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Hiển thị lưới ảnh tập Test kèm nhãn thật, nhãn dự đoán và độ tự tin (%).
 
     Tiêu đề màu xanh lá khi dự đoán đúng và màu đỏ khi dự đoán sai.
@@ -329,7 +441,7 @@ def plot_misclassified_images(
     seed: int = 42,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Hiển thị các mẫu dự đoán sai trên tập Test để hỗ trợ phân tích nguyên nhân lỗi.
 
     Args:
@@ -423,7 +535,7 @@ def plot_confusion_matrix(
     normalize: bool = False,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Vẽ ma trận nhầm lẫn (Confusion Matrix) 10x10 bằng thuần matplotlib.
 
     Args:
@@ -480,7 +592,7 @@ def plot_per_class_accuracy(
     class_names: Sequence[str] = CLASS_NAMES,
     save_path: Optional[Union[str, Path]] = None,
     show: bool = True,
-) -> plt.Figure:
+) -> Optional[plt.Figure]:
     """Vẽ biểu đồ cột ngang thể hiện độ chính xác (%) riêng cho từng lớp trang phục.
 
     Args:
